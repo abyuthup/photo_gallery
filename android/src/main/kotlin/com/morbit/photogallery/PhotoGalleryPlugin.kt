@@ -27,7 +27,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -49,6 +52,17 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
         private const val TAG = "PhotoGallery"
         private const val THUMBNAIL_JPEG_QUALITY = 80
+
+        /** Thumbnails decoded at once. */
+        private const val THUMBNAIL_THREADS = 4
+
+        /**
+         * Extra threads allowed for cancelled decodes that are still running. MediaProvider
+         * ignores the CancellationSignal for some files (a codec it cannot decode can take
+         * 10 s to fail), so a cancelled decode may hold its thread long after its tile left
+         * the screen. Bounded so a fling past many such files cannot flood MediaProvider.
+         */
+        private const val MAX_ABANDONED_THUMBNAILS = 4
 
         val imageMetadataProjection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -118,7 +132,13 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
     // Thumbnails decode in parallel so a grid screen loads at once; listing and file
     // copies stay serial and on their own threads so they never block thumbnails.
-    private val thumbnailExecutor: ExecutorService = Executors.newFixedThreadPool(4)
+    private val thumbnailExecutor = ThreadPoolExecutor(
+        THUMBNAIL_THREADS, THUMBNAIL_THREADS, 30L, TimeUnit.SECONDS, LinkedBlockingQueue()
+    )
+
+    /** Guards [abandonedThumbnails], the pool size and [ThumbnailRequest]'s state flags. */
+    private val thumbnailPoolLock = Any()
+    private var abandonedThumbnails = 0
     private val queryExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val fileExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -134,6 +154,11 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         val signal = CancellationSignal()
         @Volatile
         var future: Future<*>? = null
+
+        // Guarded by thumbnailPoolLock.
+        var running = false
+        var finished = false
+        var abandoned = false
 
         // Main thread only.
         private var replied = false
@@ -215,6 +240,7 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         thumbnailRequests.put(requestId, request)?.let { cancelRequest(it) }
         try {
             request.future = thumbnailExecutor.submit(Runnable {
+                synchronized(thumbnailPoolLock) { request.running = true }
                 try {
                     if (request.signal.isCanceled) return@Runnable
                     val value = block(request.signal)
@@ -229,6 +255,10 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     }
                 } finally {
                     thumbnailRequests.remove(requestId, request)
+                    synchronized(thumbnailPoolLock) {
+                        request.finished = true
+                        if (request.abandoned) resizeThumbnailPool(-1)
+                    }
                 }
             })
         } catch (e: RejectedExecutionException) {
@@ -247,6 +277,29 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         // Drops the task from the queue if it has not started yet.
         request.future?.cancel(false)
         request.replyCancelled()
+        synchronized(thumbnailPoolLock) {
+            // A decode that keeps running after its cancel still holds a thread: add one
+            // for the queued requests, given back when the decode ends.
+            if (request.running && !request.finished && !request.abandoned &&
+                abandonedThumbnails < MAX_ABANDONED_THUMBNAILS
+            ) {
+                request.abandoned = true
+                resizeThumbnailPool(+1)
+            }
+        }
+    }
+
+    /** Holding [thumbnailPoolLock]. The maximum may never drop below the core size. */
+    private fun resizeThumbnailPool(delta: Int) {
+        abandonedThumbnails += delta
+        val size = THUMBNAIL_THREADS + abandonedThumbnails
+        if (delta > 0) {
+            thumbnailExecutor.maximumPoolSize = size
+            thumbnailExecutor.corePoolSize = size // starts a thread for the queue
+        } else {
+            thumbnailExecutor.corePoolSize = size // the spare thread ends once idle
+            thumbnailExecutor.maximumPoolSize = size
+        }
     }
 
     private fun MethodChannel.Result.missingArgument(name: String) =
@@ -891,6 +944,11 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             }
         }
         bitmap?.run {
+            if (signal?.isCanceled == true) {
+                // Cancelled after the decode: skip the JPEG encode nobody will read.
+                recycle()
+                throw OperationCanceledException()
+            }
             ByteArrayOutputStream().use { stream ->
                 this.compress(Bitmap.CompressFormat.JPEG, THUMBNAIL_JPEG_QUALITY, stream)
                 byteArray = stream.toByteArray()
@@ -936,6 +994,11 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             }
         }
         bitmap?.run {
+            if (signal?.isCanceled == true) {
+                // Cancelled after the decode: skip the JPEG encode nobody will read.
+                recycle()
+                throw OperationCanceledException()
+            }
             ByteArrayOutputStream().use { stream ->
                 this.compress(Bitmap.CompressFormat.JPEG, THUMBNAIL_JPEG_QUALITY, stream)
                 byteArray = stream.toByteArray()
