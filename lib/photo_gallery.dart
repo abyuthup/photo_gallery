@@ -99,13 +99,28 @@ class PhotoGallery {
     return Medium.fromJson(json);
   }
 
-  /// Get medium thumbnail by medium id
+  static int _lastThumbnailRequestId = 0;
+
+  /// A fresh id to pass as `requestId` to [getThumbnail], so the request can be
+  /// cancelled with [cancelThumbnail].
+  static int newThumbnailRequestId() {
+    // Platform channels carry 32-bit ints as Int on Android: wrap well before.
+    _lastThumbnailRequestId = _lastThumbnailRequestId >= 0x3fffffff ? 1 : _lastThumbnailRequestId + 1;
+    return _lastThumbnailRequestId;
+  }
+
+  /// Get medium thumbnail by medium id.
+  ///
+  /// With a [requestId] from [newThumbnailRequestId], the request can be
+  /// cancelled with [cancelThumbnail]; it then fails with a
+  /// [PhotoGalleryException] whose code is `CANCELLED`.
   static Future<List<int>> getThumbnail({
     required String mediumId,
     MediumType? mediumType,
     int? width,
     int? height,
     bool? highQuality = false,
+    int? requestId,
   }) async {
     final bytes = await _invoke<Uint8List>('getThumbnail', {
       'mediumId': mediumId,
@@ -113,11 +128,19 @@ class PhotoGallery {
       'width': width,
       'height': height,
       'highQuality': highQuality,
+      if (requestId != null) 'requestId': requestId,
     });
     if (bytes == null) {
       throw PhotoGalleryException('NOT_FOUND', "Failed to fetch thumbnail of medium $mediumId");
     }
     return bytes;
+  }
+
+  /// Cancels a [getThumbnail] call made with [requestId]: a queued request is
+  /// dropped and a running decode is stopped where the platform allows. Does
+  /// nothing if the request has already finished.
+  static Future<void> cancelThumbnail(int requestId) async {
+    await _invoke<void>('cancelThumbnail', {'requestId': requestId});
   }
 
   /// Get video thumbnail from video file path

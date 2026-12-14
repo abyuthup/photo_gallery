@@ -10,8 +10,10 @@ import android.database.Cursor.FIELD_TYPE_INTEGER
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.os.OperationCanceledException
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Size
@@ -21,8 +23,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -119,6 +123,31 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     private val fileExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    /**
+     * Thumbnail requests that carry a Dart `requestId`, so `cancelThumbnail` can drop
+     * them. A grid that is flung past hundreds of tiles would otherwise leave every
+     * one of their decodes queued ahead of the tiles that are now on screen.
+     */
+    private val thumbnailRequests = ConcurrentHashMap<Int, ThumbnailRequest>()
+
+    private class ThumbnailRequest(private val result: MethodChannel.Result) {
+        val signal = CancellationSignal()
+        @Volatile
+        var future: Future<*>? = null
+
+        // Main thread only.
+        private var replied = false
+
+        /** Replies once, on the main thread; a later reply (after a cancel) is dropped. */
+        fun reply(send: (MethodChannel.Result) -> Unit) {
+            if (replied) return
+            replied = true
+            send(result)
+        }
+
+        fun replyCancelled() = reply { it.error("CANCELLED", "Thumbnail request cancelled", null) }
+    }
+
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         context = flutterPluginBinding.applicationContext
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, "photo_gallery")
@@ -171,6 +200,55 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         }
     }
 
+    /**
+     * Like [runAsync], for a thumbnail that `cancelThumbnail(requestId)` may cancel.
+     * A cancel replies `CANCELLED` at once; a decode already running is told through
+     * the [CancellationSignal] and its late result is dropped.
+     */
+    private fun runCancellableThumbnail(
+        requestId: Int,
+        result: MethodChannel.Result,
+        block: (CancellationSignal) -> ByteArray?
+    ) {
+        val request = ThumbnailRequest(result)
+        // A reused id would orphan the earlier request: cancel that one first.
+        thumbnailRequests.put(requestId, request)?.let { cancelRequest(it) }
+        try {
+            request.future = thumbnailExecutor.submit(Runnable {
+                try {
+                    if (request.signal.isCanceled) return@Runnable
+                    val value = block(request.signal)
+                    mainHandler.post { request.reply { it.success(value) } }
+                } catch (e: Throwable) {
+                    if (e !is OperationCanceledException && !request.signal.isCanceled) {
+                        Log.e(TAG, "Platform call failed", e)
+                    }
+                    mainHandler.post {
+                        if (e is OperationCanceledException) request.replyCancelled()
+                        else request.reply { it.error(e.javaClass.simpleName, e.message, null) }
+                    }
+                } finally {
+                    thumbnailRequests.remove(requestId, request)
+                }
+            })
+        } catch (e: RejectedExecutionException) {
+            thumbnailRequests.remove(requestId, request)
+            request.reply { it.error("UNAVAILABLE", "Plugin is detached", null) }
+        }
+    }
+
+    private fun cancelThumbnail(requestId: Int) {
+        thumbnailRequests.remove(requestId)?.let { cancelRequest(it) }
+    }
+
+    /** Main thread only, like every reply. */
+    private fun cancelRequest(request: ThumbnailRequest) {
+        request.signal.cancel()
+        // Drops the task from the queue if it has not started yet.
+        request.future?.cancel(false)
+        request.replyCancelled()
+    }
+
     private fun MethodChannel.Result.missingArgument(name: String) =
         error("INVALID_ARGUMENT", "Missing required argument '$name'", null)
 
@@ -212,9 +290,23 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                 val width = call.argument<Int>("width")
                 val height = call.argument<Int>("height")
                 val highQuality = call.argument<Boolean>("highQuality")
-                runAsync(thumbnailExecutor, result) {
-                    getThumbnail(mediumId, mediumType, width, height, highQuality)
+                val requestId = call.argument<Int>("requestId")
+                if (requestId == null) {
+                    runAsync(thumbnailExecutor, result) {
+                        getThumbnail(mediumId, mediumType, width, height, highQuality)
+                    }
+                } else {
+                    runCancellableThumbnail(requestId, result) { signal ->
+                        getThumbnail(mediumId, mediumType, width, height, highQuality, signal)
+                    }
                 }
+            }
+
+            "cancelThumbnail" -> {
+                val requestId = call.argument<Int>("requestId")
+                    ?: return result.missingArgument("requestId")
+                cancelThumbnail(requestId)
+                result.success(null)
             }
 
             "getVideoThumbnailFromPath" -> {
@@ -740,15 +832,16 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         mediumType: String?,
         width: Int?,
         height: Int?,
-        highQuality: Boolean?
+        highQuality: Boolean?,
+        signal: CancellationSignal? = null
     ): ByteArray? {
         return when (mediumType) {
             imageType -> {
-                getImageThumbnail(mediumId, width, height, highQuality)
+                getImageThumbnail(mediumId, width, height, highQuality, signal)
             }
 
             videoType -> {
-                getVideoThumbnail(mediumId, width, height, highQuality)
+                getVideoThumbnail(mediumId, width, height, highQuality, signal)
             }
 
             /*audioType -> {
@@ -763,7 +856,13 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         }
     }
 
-    private fun getImageThumbnail(mediumId: String, width: Int?, height: Int?, highQuality: Boolean?): ByteArray? {
+    private fun getImageThumbnail(
+        mediumId: String,
+        width: Int?,
+        height: Int?,
+        highQuality: Boolean?,
+        signal: CancellationSignal? = null
+    ): ByteArray? {
         var byteArray: ByteArray? = null
 
         val bitmap: Bitmap? = this.context.run {
@@ -774,8 +873,10 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     this.contentResolver.loadThumbnail(
                         ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediumId.toLong()),
                         Size(widthSize, heightSize),
-                        null
+                        signal
                     )
+                } catch (e: OperationCanceledException) {
+                    throw e
                 } catch (e: Exception) {
                     null
                 }
@@ -800,7 +901,13 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
         return byteArray
     }
 
-    private fun getVideoThumbnail(mediumId: String, width: Int?, height: Int?, highQuality: Boolean?): ByteArray? {
+    private fun getVideoThumbnail(
+        mediumId: String,
+        width: Int?,
+        height: Int?,
+        highQuality: Boolean?,
+        signal: CancellationSignal? = null
+    ): ByteArray? {
         var byteArray: ByteArray? = null
 
         val bitmap: Bitmap? = this.context.run {
@@ -811,8 +918,10 @@ class PhotoGalleryPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     this.contentResolver.loadThumbnail(
                         ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, mediumId.toLong()),
                         Size(widthSize, heightSize),
-                        null
+                        signal
                     )
+                } catch (e: OperationCanceledException) {
+                    throw e
                 } catch (e: Exception) {
                     null
                 }

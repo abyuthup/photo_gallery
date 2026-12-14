@@ -22,6 +22,35 @@ public class SwiftPhotoGalleryPlugin: NSObject, FlutterPlugin {
 
   private static let thumbnailJpegQuality: CGFloat = 0.8
 
+  /// A thumbnail reply that is sent once: a cancel answers at once, and the
+  /// Photos callback that may still follow is dropped. Main thread only.
+  private final class PendingThumbnail {
+    private let result: FlutterResult
+    private(set) var replied = false
+
+    init(_ result: @escaping FlutterResult) { self.result = result }
+
+    func reply(_ value: Any) {
+      if replied { return }
+      replied = true
+      result(value)
+    }
+  }
+
+  // Thumbnail requests made with a Dart requestId, so cancelThumbnail can stop
+  // them: a grid flung past many tiles must not leave their decodes (and iCloud
+  // downloads) running ahead of the tiles on screen. Main thread only.
+  private var thumbnailRequests: [Int: (imageRequest: PHImageRequestID, pending: PendingThumbnail)] = [:]
+
+  private func cancel(_ request: (imageRequest: PHImageRequestID, pending: PendingThumbnail)) {
+    PHImageManager.default().cancelImageRequest(request.imageRequest)
+    request.pending.reply(FlutterError(code: "CANCELLED", message: "Thumbnail request cancelled", details: nil))
+  }
+
+  private func onMain(_ block: @escaping () -> Void) {
+    if Thread.isMainThread { block() } else { DispatchQueue.main.async(execute: block) }
+  }
+
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let arguments = call.arguments as? [String: Any] ?? [:]
 
@@ -77,15 +106,36 @@ public class SwiftPhotoGalleryPlugin: NSObject, FlutterPlugin {
       let width = arguments["width"] as? NSNumber
       let height = arguments["height"] as? NSNumber
       let highQuality = arguments["highQuality"] as? Bool
-      getThumbnail(
+      let requestId = (arguments["requestId"] as? NSNumber)?.intValue
+      let pending = PendingThumbnail(result)
+      let imageRequest = getThumbnail(
         mediumId: mediumId,
         width: width,
         height: height,
         highQuality: highQuality,
         completion: { (data: Data?, error: Error?) -> Void in
-          self.reply(result, data: data, error: error)
+          let value: Any = data ?? self.flutterError(error, fallbackCode: "NOT_FOUND")
+          self.onMain {
+            if let requestId = requestId, self.thumbnailRequests[requestId]?.pending === pending {
+              self.thumbnailRequests.removeValue(forKey: requestId)
+            }
+            pending.reply(value)
+          }
         }
       )
+      if let requestId = requestId, let imageRequest = imageRequest, !pending.replied {
+        // A reused id would orphan the earlier request: cancel that one first.
+        if let previous = thumbnailRequests[requestId] { cancel(previous) }
+        thumbnailRequests[requestId] = (imageRequest, pending)
+      }
+    }
+    else if(call.method == "cancelThumbnail") {
+      guard let requestId = (arguments["requestId"] as? NSNumber)?.intValue else {
+        result(missingArgument("requestId"))
+        return
+      }
+      if let request = thumbnailRequests.removeValue(forKey: requestId) { cancel(request) }
+      result(nil)
     }
     else if(call.method == "getVideoThumbnailFromPath") {
       guard let videoPath = arguments["videoPath"] as? String else {
@@ -353,7 +403,7 @@ public class SwiftPhotoGalleryPlugin: NSObject, FlutterPlugin {
     height: NSNumber?,
     highQuality: Bool?,
     completion: @escaping (Data?, Error?) -> Void
-  ) {
+  ) -> PHImageRequestID? {
     let manager = PHImageManager.default()
     let fetchOptions = PHFetchOptions()
     if #available(iOS 9, *) {
@@ -371,7 +421,7 @@ public class SwiftPhotoGalleryPlugin: NSObject, FlutterPlugin {
       options.isNetworkAccessAllowed = true
 
       let imageSize = CGSize(width: width?.intValue ?? 128, height: height?.intValue ?? 128)
-      manager.requestImage(
+      return manager.requestImage(
         for: asset,
         targetSize: CGSize(
           width: imageSize.width * self.screenScale,
@@ -388,10 +438,10 @@ public class SwiftPhotoGalleryPlugin: NSObject, FlutterPlugin {
           completion(bytes, nil)
         }
       )
-      return
     }
 
     completion(nil, NSError(domain: "photo_gallery", code: 404, userInfo: nil))
+    return nil
   }
 
   private func getVideoThumbnailFromPath(

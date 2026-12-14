@@ -60,11 +60,13 @@ class Medium {
             ? DateTime.fromMillisecondsSinceEpoch(json['modifiedDate'])
             : null;
 
-  /// Get a JPEG thumbnail's data for this medium.
+  /// Get a JPEG thumbnail's data for this medium. See
+  /// [PhotoGallery.getThumbnail] for [requestId].
   Future<List<int>> getThumbnail({
     int? width,
     int? height,
     bool? highQuality = false,
+    int? requestId,
   }) {
     return PhotoGallery.getThumbnail(
       mediumId: id,
@@ -72,6 +74,7 @@ class Medium {
       height: height,
       mediumType: mediumType,
       highQuality: highQuality,
+      requestId: requestId,
     );
   }
 
